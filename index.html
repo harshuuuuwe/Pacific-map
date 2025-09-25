@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Pacific Map — Tap a country</title>
+
+<!-- Leaflet CSS -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+<style>
+  html,body,#map { height:100%; margin:0; padding:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+  #infoPanel {
+    position: absolute; right: 12px; top: 12px; width: 360px; max-width: 92%;
+    background: rgba(255,255,255,0.98); border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,0.18);
+    padding: 14px; z-index:1000; overflow:auto; max-height:88vh; display:none;
+  }
+  #infoPanel h2{ margin:0 0 6px 0; font-size:1.1rem;}
+  #infoPanel img.flag{ width:64px; height:auto; border-radius:6px; float:right; }
+  #closeBtn{ float:right; background:#eee; border:0; padding:6px 8px;border-radius:8px; cursor:pointer;}
+  .meta { font-size:0.92rem; margin-bottom:8px; color:#222; }
+  .meta b{ display:inline-block; width:120px; }
+  #historyText{ white-space:pre-wrap; margin-top:6px; font-size:0.9rem; color:#333; }
+  canvas{ width:100% !important; max-width:100%; height:160px !important; }
+  /* mobile friendly popup tweaks */
+  @media (max-width:420px){
+    #infoPanel{ right:8px; left:8px; width:auto; padding:12px; border-radius:10px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="infoPanel" role="dialog" aria-labelledby="countryTitle">
+  <button id="closeBtn" title="Close">✕</button>
+  <h2 id="countryTitle">Country</h2>
+  <img id="flag" class="flag" src="" alt="flag" />
+  <div class="meta" id="basicMeta"></div>
+  <div class="meta" id="neighMeta"></div>
+  <canvas id="historyChart"></canvas>
+  <div id="historyText"></div>
+  <div style="height:10px"></div>
+  <div style="font-size:0.85rem; color:#555;">Source: REST Countries API & Wikipedia (summary).</div>
+</div>
+
+<!-- Leaflet, topojson-client, Chart.js -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
+<script>
+/*
+  Pacific-focused interactive map.
+  - Loads world topojson, converts to GeoJSON.
+  - Filters countries by centroid longitude falling in Pacific span.
+  - On click, fetch REST Countries + Wikipedia summary, show panel + chart (timeline of years found).
+  Notes: best-effort approach. Keep network use modest on phones.
+*/
+
+/* ---- CONFIG ---- */
+const PACIFIC_LON_MIN = 110;      // 110°E
+const PACIFIC_LON_MAX_WRAP = 290; // -70W == 290 in 0..360 wrap
+const TOPOJSON_URL = "https://unpkg.com/world-atlas@2.0.2/countries-110m.json";
+const RESTCOUNTRIES_BY_NAME = name => `https://restcountries.com/v3.1/name/${encodeURIComponent(name)}?fullText=true`;
+const WIKI_SUMMARY = title => `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
+
+/* ---- Utilities ---- */
+function normalizeLon(lon){
+  // map lon into 0..360
+  let n = lon;
+  while(n < 0) n += 360;
+  while(n >= 360) n -= 360;
+  return n;
+}
+
+function geoFeatureCentroid(feature){
+  // approximate centroid: average of coordinates (works okay for countries here)
+  const coords = [];
+  function pushCoords(arr){
+    for(const c of arr){
+      if(typeof c[0] === 'number') coords.push(c);
+      else pushCoords(c);
+    }
+  }
+  const geom = feature.geometry;
+  if(geom.type === 'MultiPolygon') pushCoords(geom.coordinates);
+  else if(geom.type === 'Polygon') pushCoords(geom.coordinates);
+  else return {lat:0, lon:0};
+  let sumX=0,sumY=0;
+  coords.forEach(c => { sumX += c[0]; sumY += c[1]; });
+  return { lon: sumX/coords.length, lat: sumY/coords.length };
+}
+
+/* ---- Map init ---- */
+const map = L.map('map', { zoomControl:true }).setView([0,160], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+  attribution: '&copy; OpenStreetMap contributors', maxZoom:6, minZoom:2
+}).addTo(map);
+
+/* storage for alpha3->name map to resolve neighbors later */
+let alpha3ToName = {};
+
+/* load topojson world, convert to geojson, filter by centroid lon in Pacific span */
+fetch(TOPOJSON_URL).then(r => r.json()).then(topo => {
+  const countries = topojson.feature(topo, topo.objects.countries);
+  // We need a mapping from id to name and iso_a3. world-atlas countries have numeric ids only.
+  // For simplicity, fetch a simple country list from REST Countries once to build alpha3 map.
+  return fetch('https://restcountries.com/v3.1/all').then(r => r.json()).then(allCountries => {
+    // build alpha3 map and a quick lookup by numeric cca3? we'll map by common name when possible.
+    allCountries.forEach(c => {
+      if(c.cca3) alpha3ToName[c.cca3] = c.name.common;
+    });
+
+    // We'll add countries to map, but only those whose centroid lon falls in Pacific window
+    const visibleLayer = L.geoJSON(null, {
+      style: defaultStyle,
+      onEachFeature: onEachCountry
+    }).addTo(map);
+
+    countries.features.forEach(f => {
+      // Some topojson features don't have properties.name. We try to use REST dataset to match by iso_n3.
+      // world-atlas 'id' is numeric ISO N3. Try to find name from REST countries by numeric code.
+      const n3 = f.id && String(f.id).padStart(3,'0');
+      const matching = allCountries.find(c => c.cioc === f.id || c.numericCode === n3 || (c.cca3===f.properties && false));
+      // but restful data doesn't map cleanly here; simpler: use 'name' fallback by searching a country containing this polygon centroid.
+      const centroid = geoFeatureCentroid(f);
+      const normLon = normalizeLon(centroid.lon);
+      if(normLon >= PACIFIC_LON_MIN && normLon <= PACIFIC_LON_MAX_WRAP){
+        // attach crude name: some topojson features have properties.name, but world-atlas doesn't.
+        // use reverse lookup to find country whose lat/lon near centroid from REST countries list
+        const near = allCountries.find(c => {
+          if(!c.latlng || c.latlng.length < 2) return false;
+          const [lat, lon] = c.latlng;
+          const dlat = Math.abs(lat - centroid.lat);
+          const dlon = Math.abs(normalizeLon(lon) - normLon);
+          return dlat < 7 && dlon < 12; // loose proximity heuristic
+        });
+        if(near){
+          f.properties = f.properties || {};
+          f.properties.name = near.name.common;
+          f.properties.cca3 = near.cca3;
+        } else {
+          // fallback: try default name field if present
+          f.properties = f.properties || {};
+          f.properties.name = f.properties.name || ("country-" + f.id);
+        }
+        visibleLayer.addData(f);
+      }
+    });
+
+  });
+}).catch(e => console.error("TopoJSON load error:", e));
+
+function defaultStyle(){
+  return { color:'#0b57a4', weight:1.2, fillColor: '#66b0ff', fillOpacity:0.4, dashArray:'' };
+}
+
+function highlightStyle(){
+  return { color:'#08306b', weight:2.5, fillColor: '#cfe9ff', fillOpacity:0.7 };
+}
+
+function onEachCountry(feature, layer){
+  const nm = (feature.properties && feature.properties.name) || 'Unknown';
+  layer.bindTooltip(nm, {direction:'center', permanent:false, sticky:true});
+  layer.on({
+    click: () => onCountryClick(feature, layer),
+    mouseover: e => layer.setStyle(highlightStyle()),
+    mouseout: e => layer.setStyle(defaultStyle())
+  });
+}
+
+/* ---- Info panel and click handling ---- */
+const panel = document.getElementById('infoPanel');
+const countryTitle = document.getElementById('countryTitle');
+const basicMeta = document.getElementById('basicMeta');
+const neighMeta = document.getElementById('neighMeta');
+const flagImg = document.getElementById('flag');
+const historyText = document.getElementById('historyText');
+const closeBtn = document.getElementById('closeBtn');
+let chartInstance = null;
+
+closeBtn.onclick = ()=> { panel.style.display='none'; if(chartInstance) chartInstance.destroy(); };
+
+async function onCountryClick(feature, layer){
+  const name = feature.properties && (feature.properties.name || feature.properties.NAME || feature.properties.admin) || 'Unknown';
+  countryTitle.textContent = name;
+  basicMeta.innerHTML = "Loading…";
+  neighMeta.innerHTML = "";
+  flagImg.src = "";
+  historyText.textContent = "";
+  panel.style.display = 'block';
+  if(chartInstance){ chartInstance.destroy(); chartInstance = null; }
+
+  // 1) REST Countries for facts
+  try {
+    const res = await fetch(RESTCOUNTRIES_BY_NAME(name));
+    if(!res.ok) throw new Error("REST Countries no data");
+    const arr = await res.json();
+    const country = arr[0];
+    // populate basic meta
+    const capital = (country.capital && country.capital[0]) || "—";
+    const currency = country.currencies ? Object.values(country.currencies).map(c=>c.name+" ("+c.symbol+")").join(', ') : "—";
+    const leader = (country.government && country.government.headOfState) || (country.headOfState || "—"); // best-effort
+    const population = country.population ? country.population.toLocaleString() : "—";
+    const area = country.area ? country.area.toLocaleString()+" km²" : "—";
+    const languages = country.languages ? Object.values(country.languages).join(', ') : "—";
+    basicMeta.innerHTML = `
+      <div><b>Capital:</b> ${capital}</div>
+      <div><b>Currency:</b> ${currency}</div>
+      <div><b>Leader:</b> ${leader}</div>
+      <div><b>Population:</b> ${population}</div>
+      <div><b>Area:</b> ${area}</div>
+      <div><b>Languages:</b> ${languages}</div>
+    `;
+    flagImg.src = country.flags && country.flags.svg ? country.flags.svg : (country.flags && country.flags.png ? country.flags.png : "");
+    flagImg.alt = name + " flag";
+
+    // neighbors: use 'borders' field (cca3 codes)
+    if(country.borders && country.borders.length){
+      // map cca3 to names using REST countries list cached earlier (alpha3ToName)
+      const names = country.borders.map(code => alpha3ToName[code] || code);
+      neighMeta.innerHTML = "<b>Neighbors:</b> " + names.join(', ');
+    } else {
+      neighMeta.innerHTML = "<b>Neighbors:</b> None (island or no data)";
+    }
+
+    // 2) Wikipedia summary
+    try {
+      const wikiRes = await fetch(WIKI_SUMMARY(name));
+      if(wikiRes.ok){
+        const wikiJson = await wikiRes.json();
+        const extract = wikiJson.extract || wikiJson.description || "";
+        historyText.textContent = extract || "No Wikipedia summary available.";
+
+        // find years/dates in extract to form a timeline-like chart
+        const years = [];
+        const yearRegex = /\b(1[0-9]{3}|20[0-9]{2}|[0-9]{3})\b/g;
+        let m;
+        while((m = yearRegex.exec(extract)) !== null){
+          const y = parseInt(m[1]);
+          if(y >= 500 && y <= 2025) years.push(y);
+        }
+        // build counts per year-decade buckets
+        if(years.length){
+          const buckets = {};
+          years.forEach(y=>{
+            const dec = Math.floor(y/10)*10;
+            buckets[dec] = (buckets[dec]||0)+1;
+          });
+          const labels = Object.keys(buckets).sort((a,b)=>a-b).map(x => x+"s");
+          const data = labels.map(l => buckets[parseInt(l)] || 0);
+          // create chart
+          const ctx = document.getElementById('historyChart').getContext('2d');
+          chartInstance = new Chart(ctx, {
+            type: 'bar',
+            data: {
+              labels: labels,
+              datasets: [{ label: 'Mentions by decade (from wiki summary)', data: data }]
+            },
+            options: { responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}}
+          });
+        } else {
+          // empty chart placeholder
+          const ctx = document.getElementById('historyChart').getContext('2d');
+          chartInstance = new Chart(ctx, {
+            type: 'bar',
+            data: { labels:['No timeline data'], datasets:[{label:'', data:[1]}] },
+            options:{ responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false}}}
+          });
+        }
+
+        // Best-effort extraction of rivers / mountains by keyword scanning (very rough)
+        const rivers = [];
+        const mountains = [];
+        const riverRegex = /\b([A-Z][a-z]+ River)\b/g;
+        const mountainRegex = /\b(Mount [A-Z][a-z]+|[A-Z][a-z]+ Range)\b/g;
+        let r;
+        while((r=riverRegex.exec(extract))!==null) rivers.push(r[1]);
+        while((r=mountainRegex.exec(extract))!==null) mountains.push(r[1]);
+
+        if(rivers.length) basicMeta.innerHTML += `<div><b>Main rivers:</b> ${[...new Set(rivers)].slice(0,6).join(', ')}</div>`;
+        if(mountains.length) basicMeta.innerHTML += `<div><b>Main mountains:</b> ${[...new Set(mountains)].slice(0,6).join(', ')}</div>`;
+
+      } else {
+        historyText.textContent = "Wikipedia summary not found.";
+      }
+    } catch(werr){
+      console.warn("Wiki fetch error", werr);
+      historyText.textContent = "Could not fetch Wikipedia summary.";
+    }
+
+  } catch(err){
+    basicMeta.innerHTML = "Data not found via REST Countries.";
+    historyText.textContent = "";
+    console.warn(err);
+  }
+}
+
+</script>
+</body>
+</html>
